@@ -77,9 +77,9 @@ Lệnh này chạy toàn bộ:
 2. chuẩn bị dữ liệu train;
 3. preflight: kiểm tra SAM3 và chạy thử train trong khoảng 30–45 phút; lỗi thì dừng trước khi train thật;
 4. train và đánh giá lần lượt 4 model;
-5. đóng gói kết quả.
+5. đóng gói kết quả vào `outputs/send_back_voc2012_cityscapes/` (mục 6).
 
-Log được ghi vào `outputs/logs/`.
+Log được ghi vào `outputs/logs/`. Cần khoảng 10 GB ổ trống.
 
 **Bị ngắt giữa chừng** (hết giờ, bị kill, mất điện): **chạy lại đúng lệnh trên.**
 - Các bước đã xong được bỏ qua.
@@ -88,8 +88,8 @@ Log được ghi vào `outputs/logs/`.
 
 ## 4. PASCAL-Context 59 (job riêng)
 
-PC-59 chạy bằng **lệnh riêng**, độc lập với lệnh ở mục 3; chạy trước hay sau đều được. Job này chạy SAM3 gốc trên
-val, rồi train 2 model (A2 rồi A1); output ghi vào `outputs/pc59/`.
+PC-59 chạy bằng **lệnh riêng**: train 2 model (A2 rồi A1), output ghi vào `outputs/pc59/`. **Nên chạy sau lệnh ở
+mục 3, cùng `paths.yaml`**: job PC-59 dùng lại phần kiểm tra môi trường mà job ở mục 3 đã làm.
 
 ### 4.1 Dữ liệu
 
@@ -116,22 +116,10 @@ python run_finetune_pc59.py --config paths.yaml
 
 Các bước:
 1. kiểm tra, chuẩn bị dữ liệu, preflight (chạy thử train trên PC-59);
-2. **SAM3 gốc** (chưa fine-tune) trên 5105 ảnh val ở ngưỡng 0.5;
-3. train và đánh giá A2, rồi A1;
-4. đóng gói.
+2. train và đánh giá A2, rồi A1;
+3. đóng gói kết quả vào `outputs/pc59/send_back_pc59/` (mục 6).
 
-**Bị ngắt thì chạy lại đúng lệnh trên**; bước đánh giá val tiếp tục từ ảnh đang dở. Job này cần khoảng 10 GB ổ
-trống (PC-59 không lưu `val_raw/`); log ở `outputs/pc59/logs/`.
-
-```
-outputs/pc59/
-├── logs/, preflight/, data_coco/
-├── pc59_base/               SAM3 gốc: val_report.json, val_conf_tau.npz, val_pred/ (ảnh dự đoán ở 0.5), val_conf/
-├── pc59_A2/, pc59_A1/       best.pt, best.json, holdout_history.json, val_report.json, val_conf_tau.npz,
-│                            val_pred/ (ảnh dự đoán ở ngưỡng chọn trên holdout), val_conf/, ...
-├── sam3ft_pc59_summary.csv  bảng kết quả: base, A2, A1
-└── sam3ft_pc59_results_pack.zip
-```
+**Bị ngắt thì chạy lại đúng lệnh trên.** Cần khoảng 10 GB ổ trống; log ở `outputs/pc59/logs/`.
 
 ## 5. Cấu trúc thư mục
 
@@ -152,22 +140,35 @@ sam3_finetune/
 ├── data/, weights/          dữ liệu và sam3.pt (không đưa lên git)
 └── outputs/
     ├── logs/                log
-    ├── <ds>_<cfg>/          mỗi model: best.pt, best.json, holdout_history.json, val_report.json, val_raw/, ...
-    ├── sam3ft_summary.csv   bảng kết quả, mỗi model một dòng
-    ├── sam3ft_results_pack.zip
-    └── pc59/                job PC-59 (mục 4.2)
+    ├── preflight/, data_coco/
+    ├── <ds>_<cfg>/          mỗi model, ví dụ voc2012_A2/: voc2012_A2_best.pt, _best.json, _holdout_history.json,
+    │                        _val_report.json, _val_conf_tau.npz, _val_pred/, _val_conf/, ...
+    ├── send_back_voc2012_cityscapes/      mọi thứ cần gửi lại (mục 6)
+    └── pc59/                job PC-59: logs/, preflight/, data_coco/, pc59_A2/, pc59_A1/, send_back_pc59/
 ```
 
 ## 6. Gửi lại kết quả
 
-- **`outputs/sam3ft_results_pack.zip`**: các file nhỏ (json, csv, log, confusion); đây là file chính.
-- Nếu được thì gửi thêm `outputs/<ds>_<cfg>/<ds>_<cfg>_best.pt` của 4 model (A2 khoảng 130 MB, A1 khoảng 10 MB)
-  và các thư mục `*_val_raw/` (mỗi model khoảng 1–2 GB, nên nén riêng).
-- Job PC-59:
-  - **`outputs/pc59/sam3ft_pc59_results_pack.zip`** (file chính);
-  - 3 thư mục ảnh dự đoán `pc59_base/pc59_base_val_pred/`, `pc59_A2/pc59_A2_val_pred/`, `pc59_A1/pc59_A1_val_pred/`
-    (khoảng 30 MB mỗi thư mục, nén chung một file);
-  - nếu được thì thêm `pc59_A2_best.pt`, `pc59_A1_best.pt`.
+Mỗi job gom sẵn mọi thứ cần gửi vào **một thư mục**; chỉ cần gửi lại nguyên thư mục đó:
+
+```
+outputs/send_back_voc2012_cityscapes/
+├── sam3ft_voc2012_cityscapes_results.zip     kết quả: mIoU, IoU từng lớp, confusion, log (file chính)
+├── sam3ft_voc2012_cityscapes_summary.csv     bảng tóm tắt, mỗi model một dòng
+├── sam3ft_voc2012_A2_best.pt                 trọng số đã fine-tune (A2 khoảng 130 MB, A1 khoảng 10 MB)
+├── sam3ft_voc2012_A1_best.pt
+├── sam3ft_cityscapes_A2_best.pt
+├── sam3ft_cityscapes_A1_best.pt
+└── sam3ft_<ds>_<cfg>_val_pred.zip            ảnh dự đoán trên val, mỗi model một file
+
+outputs/pc59/send_back_pc59/
+├── sam3ft_pc59_results.zip, sam3ft_pc59_summary.csv
+├── sam3ft_pc59_A2_best.pt, sam3ft_pc59_A1_best.pt
+└── sam3ft_pc59_A2_val_pred.zip, sam3ft_pc59_A1_val_pred.zip
+```
+
+Thư mục được cập nhật sau mỗi model xong, nên nếu job dừng giữa chừng thì phần đã xong vẫn gửi được. Mỗi thư mục
+dưới 0.5 GB. **Các file `best.pt` là bắt buộc**: chúng cùng `sam3.pt` dựng lại được đúng model đã fine-tune.
 
 ## 7. Lỗi thường gặp
 

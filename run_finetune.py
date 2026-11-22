@@ -12,8 +12,9 @@ Steps (killed? run the SAME command again: finished steps are skipped, a model i
   3 A2 Cityscapes  4 A2 VOC  5 A1 VOC, A1 Cityscapes
                each: train on fit, holdout after every epoch, early stop (ft_train.py), then val ONCE with
                the best checkpoint at tau_A chosen on holdout (ft_eval.py --mode val), then pack
-  6 summary    sam3ft_summary.csv + sam3ft_results_pack.zip (small files to send back)
-The pack is rebuilt after every model, so results of finished models are never lost.
+  6 summary    sam3ft_voc2012_cityscapes_summary.csv + sam3ft_voc2012_cityscapes_results.zip (small files)
+The pack is rebuilt after every model, so results of finished models are never lost. Everything to send back is
+collected in <out_root>/send_back_voc2012_cityscapes/ (results zip, summary, best.pt and val_pred zip per model).
 PASCAL-Context 59 is a separate job: run_finetune_pc59.py (outputs in <out_root>/pc59/, not in this pack).
 """
 from __future__ import annotations
@@ -38,7 +39,10 @@ HERE = fc.REPO_DIR
 AGREE_MIN = 0.98                  # preflight: SAM3 here vs Kaggle run-1 prediction (T4 bf16 -> H200 bf16 flips
                                   # a few border pixels; a wrong commit / checkpoint / preprocessing drops far lower)
 RELOAD_MAX = 1e-3                 # preflight: best.pt reloaded vs model in memory
-DISK_MIN_GB = 25
+DISK_MIN_GB = 10                  # no val raw (22/11): outputs < 1 GB + the resume checkpoint while training
+JOB = "voc2012_cityscapes"        # names of this job's summary / results zip / send_back folder
+SUMMARY_CSV = f"sam3ft_{JOB}_summary.csv"
+PACK_ZIP = f"sam3ft_{JOB}_results.zip"
 PREFLIGHT = {"fit_limit": 30, "holdout_limit": 4, "epoch_cap": 1}
 SMOKE = {"fit_limit": 4, "holdout_limit": 2, "epoch_cap": 2, "val_limit": 2}
 
@@ -294,6 +298,7 @@ def model_done(paths, ds, cfg, fp):
 def finish_main(paths, rn):
     write_summary(paths)
     pack(paths, rn)
+    send_back(paths, rn)
 
 
 def step_model(paths, rn, ds, cfg, limits, finish=finish_main):
@@ -319,7 +324,7 @@ def step_model(paths, rn, ds, cfg, limits, finish=finish_main):
     finish(paths, rn)
 
 
-def write_summary(paths, models=fc.MODEL_ORDER, csv_name="sam3ft_summary.csv"):
+def write_summary(paths, models=fc.MODEL_ORDER, csv_name=SUMMARY_CSV):
     rows = []
     for ds, cfg in models:
         best = fc.load_json(fc.model_file(paths, ds, cfg, "best.json"))
@@ -348,8 +353,8 @@ PACK_SUFFIXES = (".json", ".csv", ".yaml", ".log", ".txt")
 PACK_NPZ = ("holdout_conf_tau.npz", "val_conf_tau.npz")
 
 
-def pack(paths, rn, zip_name="sam3ft_results_pack.zip", skip_top=("pc59",)):
-    """Small files only (no .pt, no raw/pred folders, no tensorboard): the part to send back.
+def pack(paths, rn, zip_name=PACK_ZIP, skip_top=("pc59",)):
+    """Small files only (no .pt, no per-image raw/conf/pred folders, no tensorboard).
     skip_top: top-level folders left out (the main pack leaves out pc59/, which has its own pack)."""
     root = Path(paths["out_root"])
     out = root / zip_name
@@ -359,9 +364,10 @@ def pack(paths, rn, zip_name="sam3ft_results_pack.zip", skip_top=("pc59",)):
         for p in sorted(root.rglob("*")):
             rel = p.relative_to(root)
             parts = set(rel.parts)
-            if rel.parts[0] in skip_top:
+            if rel.parts[0] in skip_top or rel.parts[0].startswith("send_back"):
                 continue
-            if not p.is_file() or any(x.endswith(("_val_raw", "_val_pred", "_resume", "tensorboard")) for x in parts):
+            if not p.is_file() or any(x.endswith(("_val_raw", "_val_conf", "_val_pred", "_resume", "tensorboard"))
+                                      for x in parts):
                 continue
             if "runs" in rel.parts[:2] or p.name.endswith((".tmp", ".zip")) or "fit_coco" in p.name:
                 continue
@@ -370,6 +376,40 @@ def pack(paths, rn, zip_name="sam3ft_results_pack.zip", skip_top=("pc59",)):
                 n += 1
     os.replace(tmp, out)
     rn.say(f"pack: {out} ({n} files, {out.stat().st_size / 2**20:.1f} MB)")
+
+
+def send_back(paths, rn, models=fc.MODEL_ORDER, job=JOB, zip_name=PACK_ZIP, csv_name=SUMMARY_CSV):
+    """<out_root>/send_back_<job>/ = everything to send back, with names that say what each file is:
+      sam3ft_<job>_results.zip, sam3ft_<job>_summary.csv     (copies of the pack and the summary)
+      sam3ft_<ds>_<cfg>_best.pt                              (trained weights; + sam3.pt = the fine-tuned model)
+      sam3ft_<ds>_<cfg>_val_pred.zip                         (val prediction PNGs at tau_A)
+    A model enters the folder once it is done (val finished). Rebuilt after every model."""
+    root = Path(paths["out_root"])
+    dst = root / f"send_back_{job}"
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in (zip_name, csv_name):
+        if (root / name).exists():
+            shutil.copy2(root / name, dst / name)
+    n_models = 0
+    for ds, cfg in models:
+        if fc.load_json(fc.model_file(paths, ds, cfg, "done.json")) is None:
+            continue
+        n_models += 1
+        best = fc.model_file(paths, ds, cfg, "best.pt")
+        out_pt = dst / f"sam3ft_{ds}_{cfg}_best.pt"
+        if not out_pt.exists() or out_pt.stat().st_size != best.stat().st_size:
+            shutil.copy2(best, out_pt)
+        out_zip = dst / f"sam3ft_{ds}_{cfg}_val_pred.zip"
+        if not out_zip.exists():
+            pred_dir = fc.model_file(paths, ds, cfg, "val_pred")
+            tmp = out_zip.with_name(out_zip.name + ".tmp")
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:   # PNGs are already compressed
+                for p in sorted(pred_dir.glob("*.png")):
+                    z.write(p, f"{ds}_{cfg}_val_pred/{p.name}")
+            os.replace(tmp, out_zip)
+    size = sum(p.stat().st_size for p in dst.iterdir() if p.is_file()) / 2**20
+    rn.say(f"send back: {dst} ({n_models} finished model(s), {size:.0f} MB)")
+    return dst
 
 
 # ----------------------------------------------------------------------------------------------
@@ -442,7 +482,8 @@ def main():
     for r in write_summary(paths):
         rn.say("  " + ", ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in r.items()))
     pack(paths, rn)
-    rn.say(f"ALL DONE in {(time.time() - t0) / 3600:.2f} h. Send back {Path(paths['out_root']) / 'sam3ft_results_pack.zip'}")
+    dst = send_back(paths, rn)
+    rn.say(f"ALL DONE in {(time.time() - t0) / 3600:.2f} h. Send back the whole folder {dst}")
 
 
 if __name__ == "__main__":

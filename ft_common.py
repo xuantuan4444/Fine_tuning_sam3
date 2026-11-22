@@ -32,10 +32,14 @@ CONFIG_YAML = REPO_DIR / "configs" / "ft_sam3_seg.yaml"
 # ----------------------------------------------------------------------------------------------
 SAM3_COMMIT = "f1647e8d0c1d280991f4d1b7d974c2704537fe66"
 SAM3_CKPT_SHA256 = "9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e"
-CODE_VERSION = "ft-1.0"                 # bump when a change alters any output
+CODE_VERSION = "ft-1.1"                 # bump when a change alters any output (1.1, 22/11: tau grid to 0.90,
+                                        # no val raw, send_back folders; the 1.0 run was cancelled, nothing kept)
 
 PRECISION = "bf16"                      # autocast dtype on GPU (as the Kaggle runs)
-TAU_GRID = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
+# tau grid for holdout selection (tau_A) and the val curve. Method B's tau* used 0.05-0.70 on SAM3 as released;
+# a fine-tuned model may score higher, so A searches up to 0.90 (decided 22/11, (c)) with the same rule.
+TAU_GRID = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70,
+            0.75, 0.80, 0.85, 0.90]
 TAUS = np.array(TAU_GRID, np.float64)
 NT = len(TAUS)
 NB = NT + 1                             # score bin b = number of grid values strictly below the score
@@ -67,11 +71,11 @@ FT_CONFIGS = ("A2", "A1")
 MAIN_DATASETS = ("cityscapes", "voc2012")             # run_finetune.py
 PC59_MODEL_ORDER = [("pc59", "A2"), ("pc59", "A1")]   # run_finetune_pc59.py (separate job, decided 18/11)
 DATASETS = ("voc2012", "cityscapes", "pc59")
-# val outputs (Q-P3, decided 18/11): VOC/City keep the per-image raw .npz (run-1 format, error analysis, resume);
-# PC59 keeps no raw (16-21 GB per model, not needed: val only reports the fine-tune result) but a small per-image
-# confusion file <ds>_<cfg>_val_conf/<id>.npz instead, so an interrupted val resumes. val_pred/ is kept everywhere.
-VAL_SAVE_RAW = {"voc2012": True, "cityscapes": True, "pc59": False}
-BASE_CFG = "base"                       # SAM3 as released on val at 0.5 (BL0), PC59 job only (Q-P1, decided 18/11)
+# val outputs (decided 22/11, (a)): no per-image raw .npz on any dataset (only the val mIoU / per-class IoU are
+# reported); a small per-image confusion file <ds>_<cfg>_val_conf/<id>.npz lets an interrupted val resume and
+# gives the per-image confusion for bootstrap; val_pred/ (PNG) is kept for the figures.
+# True would write the run-1 raw format instead (code kept, not used).
+VAL_SAVE_RAW = {"voc2012": False, "cityscapes": False, "pc59": False}
 
 # ----------------------------------------------------------------------------------------------
 # DATASET SPEC

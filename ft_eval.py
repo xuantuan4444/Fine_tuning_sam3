@@ -11,10 +11,8 @@ Masks are ranked once by score, so ONE pass gives the confusion matrix at every 
 
 Modes (CLI):
   val        : model <ds>_<cfg>_best.pt on the whole val split, at tau_A chosen on holdout;
-               writes raw (run-1 format; VOC/City only) or a small per-image confusion file (PC59, no raw),
-               pred PNG, conf_tau, report.
-  base_val   : SAM3 as released on the whole val split (BL0; PC59 job): pred PNG at 0.5, per-image confusion,
-               conf_tau, report with mIoU at 0.5 and at every tau (no tau is chosen on val).
+               writes a small per-image confusion file (val_conf/<id>.npz, resume + bootstrap; no raw since
+               22/11, fc.VAL_SAVE_RAW), pred PNG at tau_A, conf_tau of all images, report.
   preflight  : SAM3 as released on the 50 reference holdout images (assets/<ds>_ref_pred) -> agreement
                with the Kaggle run-1 prediction (environment check + hardware noise).
   reload     : best checkpoint reloaded from disk == model in memory (holdout images of the history).
@@ -223,7 +221,7 @@ def evaluate(infer, sp, paths, split, ids, desc, raw_dir=None, pred_dir=None, pr
     from tqdm import tqdm
     assert not (raw_dir and conf_dir), "raw_dir and conf_dir are exclusive"
     dev = infer.device
-    # per-image counts (<= pixels of one image) fit int32: PC59 val 5105 x 14 x 60 x 60 is 1 GB instead of 2 GB
+    # per-image counts (<= pixels of one image) fit int32: PC59 val 5105 x 18 x 60 x 60 is 1.3 GB instead of 2.6 GB
     conf_tau = np.zeros((len(ids), fc.NT, sp.K, sp.K), np.int32)
     agree, npix, t0 = 0, 0, time.time()
     todo = []
@@ -290,7 +288,7 @@ def mode_val(paths, ds, cfg, limit=None):
     model, meta = ft_model.build_eval_model(cfg, paths["sam3_checkpoint"], best_pt, device=dev)
     assert meta["epoch"] == best["epoch"], (meta, best)
     infer = Sam3Infer(model, dev, sp.prompts)
-    save_raw = fc.VAL_SAVE_RAW[ds]                        # VOC/City: raw as before; PC59: per-image conf only
+    save_raw = fc.VAL_SAVE_RAW[ds]                        # False everywhere since 22/11: per-image conf only
     res = evaluate(infer, sp, paths, "val", ids, f"{ds} {cfg} val",
                    raw_dir=fc.model_file(paths, ds, cfg, "val_raw") if save_raw else None,
                    conf_dir=None if save_raw else fc.model_file(paths, ds, cfg, "val_conf"),
@@ -308,37 +306,10 @@ def mode_val(paths, ds, cfg, limit=None):
               "seconds": res["seconds"], "raw_format": RAW_FORMAT, "created": fc.now()}
     if not save_raw:
         del report["raw_format"]
-        report["val_raw"] = "not saved (Q-P3); per-image confusion in val_conf/<id>.npz (conf_tau int32 [NT, K, K])"
+        report["val_raw"] = "not saved; per-image confusion in val_conf/<id>.npz (conf_tau int32 [NT, K, K])"
     fc.save_json_atomic(fc.model_file(paths, ds, cfg, "val_report.json"), report)
     fc.log(f"{ds} {cfg} val: mIoU {report['miou_at_tau_A']:.4f} at tau_A={report['tau_A']} "
            f"({report['miou_at_0.5']:.4f} at 0.5), {len(ids)} images")
-    return report
-
-
-def mode_base_val(paths, ds, limit=None):
-    """SAM3 as released on val (BL0 at 0.5, the setting of the SAM3 paper). One pass also gives the mIoU at every
-    tau of the grid, reported as a curve only: no tau is chosen on val. No raw, per-image confusion for resume."""
-    import ft_model
-    sp, cfg = fc.spec(ds), fc.BASE_CFG
-    ids = sp.list_ids(paths, "val")[:limit] if limit else sp.list_ids(paths, "val")
-    dev = "cuda" if paths["device"] == "cuda" else "cpu"
-    model, _ = ft_model.build_eval_model("base", paths["sam3_checkpoint"], device=dev)
-    infer = Sam3Infer(model, dev, sp.prompts)
-    res = evaluate(infer, sp, paths, "val", ids, f"{ds} SAM3 base val",
-                   conf_dir=fc.model_file(paths, ds, cfg, "val_conf"), pred_dir=fc.model_file(paths, ds, cfg, "val_pred"),
-                   pred_tau=fc.BASE_THR)
-    s = summarize(res["conf_tau"], sp)
-    fc.save_npz_atomic(fc.model_file(paths, ds, cfg, "val_conf_tau.npz"), ids=np.array(ids), taus=fc.TAUS,
-                       conf=res["conf_tau"].astype(np.int32, copy=False), label_names=np.array(sp.names))
-    report = {"dataset": ds, "config": cfg, "model": "SAM3 as released (sam3.pt, no fine-tuning)", "split": "val",
-              "n_images": len(ids), "limit": limit, "threshold": fc.BASE_THR, "miou_at_0.5": s["miou_0.5"],
-              "miou_by_tau": dict(zip(map(str, fc.TAU_GRID), s["miou_by_tau"])), "iou_at_0.5": s["iou_at_0.5"],
-              "eval_idx": sp.eval_idx, "prompts": sp.prompts,
-              "note": "BL0 = Sam3Processor default threshold 0.5. miou_by_tau is a curve only: no tau is chosen on val.",
-              "val_raw": "not saved; per-image confusion in val_conf/<id>.npz (conf_tau int32 [NT, K, K])",
-              "seconds": res["seconds"], "created": fc.now()}
-    fc.save_json_atomic(fc.model_file(paths, ds, cfg, "val_report.json"), report)
-    fc.log(f"{ds} SAM3 base val: mIoU {report['miou_at_0.5']:.4f} at 0.5, {len(ids)} images")
     return report
 
 
@@ -428,7 +399,7 @@ def mode_rawcheck(paths, ds, raw_dir, max_images=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", required=True, choices=["val", "base_val", "preflight", "reload", "rawcheck"])
+    ap.add_argument("--mode", required=True, choices=["val", "preflight", "reload", "rawcheck"])
     ap.add_argument("--paths", required=True)
     ap.add_argument("--dataset", required=True, choices=list(fc.DATASETS))
     ap.add_argument("--cfg", choices=list(fc.FT_CONFIGS))
@@ -439,8 +410,6 @@ def main():
     paths = fc.load_paths(args.paths, [args.dataset])
     if args.mode == "val":
         mode_val(paths, args.dataset, args.cfg, args.limit)
-    elif args.mode == "base_val":
-        mode_base_val(paths, args.dataset, args.limit)
     elif args.mode == "preflight":
         mode_preflight(paths, args.dataset, args.out_json, args.limit)
     elif args.mode == "reload":

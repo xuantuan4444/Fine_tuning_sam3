@@ -17,19 +17,17 @@ Steps (killed? run the SAME command again: finished steps are skipped, a model i
                (commit and sha256 are still checked in step 0).
                Then 30-step A2 and A1 runs ON PC59 (59 queries per image: speed, GPU memory, holdout speed),
                best.pt reload check, hours estimate.
-  3 base       SAM3 as released on val (5105 images) at 0.5 = BL0 of PC59, to reproduce the SAM3 paper
-               (ft_eval.py --mode base_val; decided 18/11, Q-P1). The same pass gives the mIoU at every tau
-               (curve only, no tau chosen on val). Outputs in pc59_base/.
-  4 A2 PC59    5 A1 PC59: train on fit, holdout after every epoch, early stop (cap 4 epochs), best.pt and tau_A
+  3 A2 PC59    4 A1 PC59: train on fit, holdout after every epoch, early stop (cap 4 epochs), best.pt and tau_A
                chosen on holdout (same protocol as VOC/City), then val (5105 images) ONCE, then pack
-  6 summary    sam3ft_pc59_summary.csv (base + A2 + A1) + sam3ft_pc59_results_pack.zip (small files to send back)
-Val outputs (Q-P3, decided 18/11): no val_raw on PC59; val_pred/ (PNG) is kept for the before/after figures and a
-small per-image confusion file (val_conf/<id>.npz) lets an interrupted val resume.
+  5 summary    sam3ft_pc59_summary.csv + sam3ft_pc59_results.zip (small files)
+Everything to send back is collected in <out_root>/pc59/send_back_pc59/ (results zip, summary, best.pt and val_pred
+zip per model). Val outputs (22/11): no val_raw; val_pred/ (PNG at tau_A) and a small per-image confusion file
+(val_conf/<id>.npz, resume). SAM3 as released on PC59 val (BL0, 0.570) comes from Method B step 0 (Kaggle), so this
+job has no base run (decided 22/11, (b)).
 """
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import shutil
 import time
@@ -39,11 +37,11 @@ import ft_common as fc
 import run_finetune as rf
 
 DS = "pc59"
-DISK_MIN_GB = 10                  # no val raw (Q-P3): outputs ~0.5 GB (best.pt, 3 x val_pred ~30 MB,
-                                  # 3 x val_conf ~35 MB, COCO json) + the resume checkpoint while training
-SUMMARY_CSV = "sam3ft_pc59_summary.csv"
-PACK_ZIP = "sam3ft_pc59_results_pack.zip"
-BASE = fc.BASE_CFG
+DISK_MIN_GB = 10                  # no val raw: outputs ~0.5 GB (2 best.pt, 2 val_pred ~30 MB, 2 val_conf ~45 MB,
+                                  # COCO json) + the resume checkpoint while training
+JOB = "pc59"
+SUMMARY_CSV = f"sam3ft_{JOB}_summary.csv"
+PACK_ZIP = f"sam3ft_{JOB}_results.zip"
 
 
 def pc59_out(main_out, smoke):
@@ -53,64 +51,10 @@ def pc59_out(main_out, smoke):
     return base / DS
 
 
-def write_summary_pc59(paths):
-    """rf.write_summary (A2, A1 rows) + a first row for SAM3 as released (BL0 at 0.5)."""
-    rows = rf.write_summary(paths, fc.PC59_MODEL_ORDER, SUMMARY_CSV)
-    rep = fc.load_json(fc.model_file(paths, DS, BASE, "val_report.json"))
-    if rep is None:
-        return rows
-    keys = list(rows[0]) if rows else ["dataset", "config", "trainable_params", "best_epoch", "epochs_run", "epoch_cap",
-                                       "stopped_early", "hit_cap", "tau_A", "holdout_miou_tau_A", "holdout_miou_0.5",
-                                       "val_miou_tau_A", "val_miou_0.5", "train_and_holdout_hours", "val_hours", "status"]
-    base_row = dict.fromkeys(keys)
-    base_row.update({"dataset": DS, "config": "base (SAM3 as released)", "trainable_params": 0,
-                     "val_miou_0.5": rep["miou_at_0.5"], "val_hours": rep["seconds"] / 3600, "status": "done"})
-    rows = [base_row] + rows
-    with open(Path(paths["out_root"]) / SUMMARY_CSV, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=keys)
-        w.writeheader()
-        w.writerows(rows)
-    return rows
-
-
 def finish_pc59(paths, rn):
-    write_summary_pc59(paths)
+    rf.write_summary(paths, fc.PC59_MODEL_ORDER, SUMMARY_CSV)
     rf.pack(paths, rn, PACK_ZIP, skip_top=())
-
-
-def base_fp(paths, limit):
-    return fc.fingerprint({"code": fc.CODE_VERSION, "ds": DS, "sam3": fc.SAM3_CKPT_SHA256, "thr": fc.BASE_THR,
-                           "store": [fc.STORE_THR, fc.STORE_TOPK], "taus": fc.TAU_GRID, "limit": limit,
-                           "prompts": fc.spec(DS).prompts})
-
-
-def base_done(paths, limit):
-    d = fc.load_json(fc.model_file(paths, DS, BASE, "done.json"))
-    return d is not None and d.get("fingerprint") == base_fp(paths, limit)
-
-
-def step_base(paths, rn, limit=None):
-    """SAM3 as released on PC59 val at 0.5 (BL0). Killed? the same command resumes from the per-image files."""
-    if base_done(paths, limit):
-        rn.say(f"{DS} base: done, skip")
-        return
-    rn.banner(f"STEP 3: SAM3 as released on {DS} val at {fc.BASE_THR} (BL0, reproduces the SAM3 paper setting)")
-    args = ["ft_eval.py", "--mode", "base_val", "--paths", paths["_yaml"], "--dataset", DS]
-    if limit:
-        args += ["--limit", limit]
-    rn.run(args, f"{DS} SAM3 base val")
-    rep = fc.load_json(fc.model_file(paths, DS, BASE, "val_report.json"))
-    fc.save_json_atomic(fc.model_file(paths, DS, BASE, "done.json"),
-                        {"fingerprint": base_fp(paths, limit), "val_miou_at_0.5": rep["miou_at_0.5"], "finished": fc.now()})
-    finish_pc59(paths, rn)
-
-
-def plan_pc59(paths, smoke, models):
-    rows = rf.plan(paths, smoke, models, [DS], preflight_done(paths))
-    limit = rf.SMOKE["val_limit"] if smoke else None
-    at = len(rows) - len(models) - 1                       # before the model rows
-    rows.insert(at, (f"  {DS} base (SAM3, val, 0.5)", "done" if base_done(paths, limit) else "TODO"))
-    return rows
+    return rf.send_back(paths, rn, fc.PC59_MODEL_ORDER, JOB, PACK_ZIP, SUMMARY_CSV)
 
 
 def preflight_fp():
@@ -197,17 +141,11 @@ def step_preflight(paths, main_out, rn):
         h_cap = (cap * n_fit * speed[cfg]["s_per_step"] + cap * n_hold * s_img + sp.n_val * s_img * 1.3) / 3600
         est[f"{ds}_{cfg}"] = {"hours_if_cap": h_cap, "hours_val": sp.n_val * s_img * 1.3 / 3600}
         total += h_cap
-    s_base = speed["A2"]["s_per_holdout_image"]            # same inference path as the holdout eval
-    est[f"{DS}_{BASE}"] = {"hours_val": sp.n_val * s_base * 1.3 / 3600}
-    total += est[f"{DS}_{BASE}"]["hours_val"]
     rep["estimate_hours"] = dict(est, total_if_all_reach_cap=total)
     rn.say(f"speed: {json.dumps(speed)}")
     for k, v in est.items():
-        if "hours_if_cap" in v:
-            rn.say(f"  {k:16s} <= {v['hours_if_cap']:.1f} h (to the epoch cap, of which val {v['hours_val']:.1f} h; "
-                   f"early stopping usually ends sooner)")
-        else:
-            rn.say(f"  {k:16s} ~  {v['hours_val']:.1f} h (SAM3 as released on val)")
+        rn.say(f"  {k:16s} <= {v['hours_if_cap']:.1f} h (to the epoch cap, of which val {v['hours_val']:.1f} h; "
+               f"early stopping usually ends sooner)")
     rn.say(f"  total <= {total:.1f} h")
     rep["passed"] = not problems
     rep["problems"] = problems
@@ -240,28 +178,28 @@ def main():
     y = rf.derived_yaml(main_paths, out, "paths_pc59.yaml", coco_root=out / "data_coco")
     paths = fc.load_paths(y, [DS])
     if args.dry_run:
-        for a, b in plan_pc59(paths, args.smoke, models):
+        for a, b in rf.plan(paths, args.smoke, models, [DS], preflight_done(paths)):
             print(f"{a:28s} {b}")
         return
     rn = rf.Runner(paths, out / "logs" / f"run_{time.strftime('%Y%m%d-%H%M%S')}.log")
     t0 = time.time()
     rn.banner(f"SAM3 fine-tuning (Method A) on PASCAL-Context 59 -- {'SMOKE ' if args.smoke else ''}run, "
               f"models {models}, outputs in {out}")
-    for a, b in plan_pc59(paths, args.smoke, models):
+    for a, b in rf.plan(paths, args.smoke, models, [DS], preflight_done(paths)):
         rn.say(f"  {a:28s} {b}")
     rf.step_checks(paths, rn, args.smoke, [DS], DISK_MIN_GB)
     rn.banner("STEP 1: prepare data (GT -> COCO + RLE, PC59 train-fit)")
     rn.run(["ft_prepare_data.py", "--paths", paths["_yaml"], "--datasets", DS], "prepare data (PC59)")
     if not args.smoke and not args.skip_preflight:
         step_preflight(paths, main_paths["out_root"], rn)
-    step_base(paths, rn, rf.SMOKE["val_limit"] if args.smoke else None)
     for ds, cfg in models:
         rf.step_model(paths, rn, ds, cfg, rf.SMOKE if args.smoke else {}, finish=finish_pc59)
-    rn.banner("STEP 6: summary (PC59)")
-    for r in write_summary_pc59(paths):
+    rn.banner("STEP 5: summary (PC59)")
+    for r in rf.write_summary(paths, fc.PC59_MODEL_ORDER, SUMMARY_CSV):
         rn.say("  " + ", ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in r.items()))
     rf.pack(paths, rn, PACK_ZIP, skip_top=())
-    rn.say(f"ALL DONE in {(time.time() - t0) / 3600:.2f} h. Send back {out / PACK_ZIP}")
+    dst = rf.send_back(paths, rn, fc.PC59_MODEL_ORDER, JOB, PACK_ZIP, SUMMARY_CSV)
+    rn.say(f"ALL DONE in {(time.time() - t0) / 3600:.2f} h. Send back the whole folder {dst}")
 
 
 if __name__ == "__main__":
