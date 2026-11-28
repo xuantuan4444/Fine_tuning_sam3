@@ -1,16 +1,24 @@
-"""FtTrainer = the official sam3.train.trainer.Trainer with run_val replaced and a non-finite guard added.
+"""FtTrainer = the official sam3.train.trainer.Trainer with run_val replaced, a fix of one repo kernel, and a
+non-finite guard.
 
 Training (epoch loop, forward, losses, matcher, AdamW, bf16 AMP, gradient clipping, lr schedule, saving /
-loading the resume checkpoint) is the repo code, untouched.
+loading the resume checkpoint) is the repo code, untouched, except:
 
-Non-finite guard (28/11, _step / _run_step wrap the repo methods): VOC A2 crashed once at step ~240 of epoch 0
-because one forward gave NaN/inf predictions (scipy "matrix contains invalid numeric entries" in the repo
-matcher; the repo GradScaler already keeps NaN gradients out of the weights, but a NaN forward stops the job).
-A training batch whose matching cost or loss is non-finite is now skipped: no optimizer step (one gradient is
-set to NaN so the repo GradScaler skips the step, exactly as it does for an overflowing step), the skip is
-written to <ds>_<cfg>_skipped_steps.json, and training goes on. It stops with an error if the trainable weights
-are non-finite, after SKIP_MAX_CONSECUTIVE bad batches in a row, or after more than SKIP_MAX_TOTAL. Without a
-bad batch nothing changes. The Trainer calls run_val after every epoch
+Focal-loss backward fix (28/11, FOCAL_BWD_FIX; found by ft_diag_nan.py): the backward of the repo's Triton
+sigmoid focal loss (sam3/train/loss/sigmoid_focal_loss.py, _inner_focal_loss_bwd) computes the modulating factor
+as pow(1 - p_t, gamma - 1) * (1 - p_t). The presence loss uses gamma = 0, so when the sigmoid saturates
+(confident and correct presence logit, |x| > ~17: 1 - p_t == 0 in fp32) it is inf * 0 = NaN, while the forward
+(pow(0, 0) = 1) stays finite. VOC A2 hit this on 139 of its first 200 steps; the repo GradScaler skipped those
+steps and halved its scale each time until it was 0, then 0 * inf = NaN reached the weights. The fix keeps the
+kernel and only replaces the NON-FINITE entries of its gradient with the analytic gradient (same formula,
+computed in PyTorch; where 1 - p_t == 0 the gamma-term is 0). Finite entries are bit-identical, so a run that
+never hit the bug (City A2) is unchanged.
+
+Non-finite guard (28/11, _step / _run_step wrap the repo methods): a step whose matching cost, loss or gradients
+are non-finite is logged to <ds>_<cfg>_skipped_steps.json (the repo GradScaler skips its optimizer step); the
+run stops with an error if the trainable weights are non-finite, after SKIP_MAX_CONSECUTIVE such steps in a row,
+or after more than SKIP_MAX_TOTAL. With the focal fix none is expected; every count is reported. The Trainer
+calls run_val after every epoch
 (val_epoch_freq 1, skip_first_val False; the last epoch's val runs after the loop). Ours:
   1. evaluates the model being trained on the HOLDOUT images with the val inference of ft_eval.py
      (mIoU at every tau of the grid; epoch score = mIoU at the tau chosen by the tau* rule);
@@ -56,6 +64,80 @@ def _log_env_variables_filtered():
 
 repo_trainer.log_env_variables = _log_env_variables_filtered
 
+
+# ----------------------------------------------------------------------------------------------
+# Focal-loss backward fix (see the module docstring)
+# ----------------------------------------------------------------------------------------------
+FOCAL_FIXED = {"calls_with_fix": 0, "elements_fixed": 0}
+
+
+def focal_grad(inputs, targets, alpha, gamma, grad_output):
+    """Analytic d(loss)/d(inputs) of the sigmoid focal loss of sam3/train/loss/sigmoid_focal_loss.py
+    (same formula as its _inner_focal_loss_bwd, fp32), without the 0 * inf of the saturated case."""
+    x, y = inputs.float(), targets.float()
+    sig = torch.sigmoid(x)
+    p_t = sig * y + (1 - sig) * (1 - y)
+    one_m = 1 - p_t
+    alpha_t = alpha * y + (1 - alpha) * (1 - y)
+    bce = x.clamp(min=0) - x * y + torch.log(1 + torch.exp(-x.abs()))
+    mod = one_m.pow(gamma)                                   # pow(0, 0) = 1, as the forward kernel
+    d_pt = (2 * y - 1) * sig * (1 - sig)
+    pos = one_m > 0
+    d_mod = torch.where(pos, -gamma * d_pt * one_m.clamp(min=1e-30).pow(gamma - 1), torch.zeros_like(x))
+    g = grad_output.float()
+    g = g.reshape(()) if g.numel() == 1 else g.reshape(x.shape)
+    return g * alpha_t * ((sig - y) * mod + d_mod * bce)
+
+
+def _safe_focal_backward(orig):
+    def backward(ctx, grad_output):
+        grads = orig(ctx, grad_output)
+        gi = grads[0]
+        bad = ~torch.isfinite(gi)
+        if bool(bad.any()):
+            inputs, targets = ctx.saved_tensors
+            ref = focal_grad(inputs, targets, ctx.alpha, ctx.gamma, grad_output).to(gi.dtype)
+            FOCAL_FIXED["calls_with_fix"] += 1
+            FOCAL_FIXED["elements_fixed"] += int(bad.sum())
+            gi = torch.where(bad, ref, gi)
+        return (gi,) + tuple(grads[1:])
+    return backward
+
+
+def patch_focal_backward(module):
+    for cls in (module.SigmoidFocalLoss, module.SigmoidFocalLossReduced):
+        if not getattr(cls, "_ft_focal_fix", False):
+            cls.backward = staticmethod(_safe_focal_backward(cls.backward))
+            cls._ft_focal_fix = True
+
+
+import sam3.train.loss.sigmoid_focal_loss as repo_focal     # noqa: E402  (needs triton: server only)
+
+patch_focal_backward(repo_focal)
+
+
+def focal_selftest(device):
+    """On the GPU: the patched Triton backward is finite and equals the analytic gradient, also at saturated
+    logits where the unpatched kernel gives NaN (gamma 0, the presence loss) -> report dict; raises if wrong."""
+    x0 = torch.tensor([-40.0, -20.0, -5.0, -0.5, 0.0, 0.7, 5.0, 20.0, 40.0], device=device)
+    y = torch.tensor([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], device=device)
+    rep = {}
+    for alpha, gamma in [(0.5, 0.0), (0.25, 2.0)]:
+        for name, fn in [("reduce", repo_focal.triton_sigmoid_focal_loss_reduce),
+                         ("plain", lambda a, b, c, d: repo_focal.triton_sigmoid_focal_loss(a, b, c, d).sum())]:
+            x = x0.clone().requires_grad_(True)
+            before = FOCAL_FIXED["elements_fixed"]
+            fn(x, y, alpha, gamma).backward()
+            ref = focal_grad(x0, y, alpha, gamma, torch.ones((), device=device))
+            ok = bool(torch.isfinite(x.grad).all()) and bool(torch.allclose(x.grad, ref, rtol=1e-4, atol=1e-7))
+            rep[f"{name}_alpha{alpha}_gamma{gamma}"] = {"ok": ok, "fixed": FOCAL_FIXED["elements_fixed"] - before}
+            if not ok:
+                raise fc.PipelineError(f"focal backward fix self-test failed ({name}, gamma {gamma}): "
+                                       f"{x.grad.tolist()} vs {ref.tolist()}")
+    FOCAL_FIXED["calls_with_fix"], FOCAL_FIXED["elements_fixed"] = 0, 0     # count training only
+    return rep
+
+
 _MATCHER_NAN = "matrix contains invalid numeric entries"     # scipy linear_sum_assignment on a NaN/inf cost
 
 
@@ -99,6 +181,13 @@ class FtTrainer(Trainer):
             if len(keep) != len(old["skipped"]):
                 old["skipped"] = keep
                 fc.save_json_atomic(self.f_skip, old)
+        self.f_focal = fc.model_file(self.paths, self.ds, self.cfg, "focal_fix.json")
+        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+            rep = focal_selftest(self.device)
+            fc.log(f"{self.ds} {self.cfg}: focal-loss backward fix self-test OK {rep}")
+            if self.distributed_rank == 0:
+                fc.save_json_atomic(self.f_focal, {"fix": fc.FOCAL_BWD_FIX, "selftest": rep, "selftest_time": fc.now(),
+                                                   "epochs": (fc.load_json(self.f_focal) or {}).get("epochs", {})})
 
     # ------------------------------------------------------------------------------------------
     # Non-finite guard (see the module docstring)
@@ -132,10 +221,16 @@ class FtTrainer(Trainer):
             pass
         if phase != "train":
             return
+        if self._bad_reason is None and not self._grads_finite():
+            self._bad_reason = "non-finite gradients (the repo GradScaler skips this optimizer step)"
         if self._bad_reason is None:
             self._bad_in_a_row = 0
             return
         self._skip_this_step(phase)
+
+    def _grads_finite(self):
+        grads = [p.grad for p in unwrap_ddp_if_wrapped(self.model).parameters() if p.requires_grad and p.grad is not None]
+        return not grads or bool(torch.stack([torch.isfinite(g).all() for g in grads]).all())
 
     def _skip_this_step(self, phase):
         """Make the coming optimizer step of the repo loop a no-op, log the skip, stop if training is broken."""
@@ -221,6 +316,8 @@ class FtTrainer(Trainer):
                "miou_by_tau": s["miou_by_tau"], "steps_total": steps_now,
                "steps_this_epoch": steps_now - self._steps_mark, "train_seconds": train_sec,
                "eval_seconds": eval_sec, "peak_gpu_gb_last_step": peak, "skipped_steps_total": self._n_skipped(),
+               "focal_elements_fixed_this_session": FOCAL_FIXED["elements_fixed"],
+               "focal_calls_with_fix_this_session": FOCAL_FIXED["calls_with_fix"],
                "time": fc.now()}
         is_best = hist["best_score"] is None or score > hist["best_score"]      # ties -> earlier epoch
         if is_best:
@@ -255,10 +352,16 @@ class FtTrainer(Trainer):
                 "finished": bool(last)}
         if self.distributed_rank == 0:
             fc.save_json_atomic(self.f_hist, hist)
+            foc = fc.load_json(self.f_focal) or {"fix": fc.FOCAL_BWD_FIX, "epochs": {}}
+            foc.setdefault("epochs", {})[str(epoch)] = {
+                "elements_fixed_this_session": FOCAL_FIXED["elements_fixed"],
+                "calls_with_fix_this_session": FOCAL_FIXED["calls_with_fix"], "steps_total": steps_now,
+                "time": fc.now()}
+            fc.save_json_atomic(self.f_focal, foc)
             fc.save_json_atomic(fc.model_file(self.paths, self.ds, self.cfg, "best.json"), best)
         fc.log(f"{self.ds} {self.cfg} epoch {epoch}: holdout mIoU {score:.4f} at tau {s['tau']} "
                f"(0.5: {s['miou_0.5']:.4f}); best epoch {hist['best_epoch']} ({hist['best_score']:.4f}); "
                f"wait {hist['wait']}/{fc.PATIENCE}{'; EARLY STOP' if stop else ''}; "
-               f"skipped batches {rec['skipped_steps_total']}; "
+               f"skipped batches {rec['skipped_steps_total']}; focal NaN entries fixed {FOCAL_FIXED['elements_fixed']}; "
                f"train {train_sec / 60:.1f} min, holdout {eval_sec / 60:.1f} min")
         self._t_mark, self._steps_mark = time.time(), steps_now

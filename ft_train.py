@@ -142,6 +142,8 @@ def main():
     shutil.rmtree(Path(c.trainer.checkpoint.save_dir), ignore_errors=True)        # temporary resume file
     fc.save_json_atomic(done_f, {"fingerprint": fp, "best": best, "hours_train_and_holdout": hours,
                                  "train_guard": fc.TRAIN_GUARD, "skipped_steps": len(skipped),
+                                 "focal_bwd_fix": fc.FOCAL_BWD_FIX,
+                                 "focal_fix": fc.load_json(fc.model_file(paths, ds, cfg, "focal_fix.json")),
                                  "this_session_hours": (time.time() - t0) / 3600, "finished": fc.now(),
                                  "torch": torch.__version__,
                                  "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"})

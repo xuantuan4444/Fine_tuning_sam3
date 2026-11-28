@@ -40,6 +40,9 @@ DIAG_ROOT = HERE / "outputs_diag_nan"
 # well before the weights break); City A2 = the model that trained fine (same code, reference rate); VOC A1
 # tells whether the NaN source also hits A1 (only the segmentation head is trained there).
 DIAG_RUNS = [("voc2012", "A2", 200), ("cityscapes", "A2", 200), ("voc2012", "A1", 100)]
+# 28/11 run (before the fix): VOC A2 139/200 bad steps, all from the Triton focal-loss backward of the presence
+# loss (gamma 0, saturated sigmoid -> 0 * inf); City A2 0/200, VOC A1 0/100. FtTrainer now carries the fix, so
+# running this again checks it (expected: 0 bad steps everywhere; ft_trainer.FOCAL_FIXED counts fixed entries).
 MAX_ANOMALY = 3
 STEPS_ENV = "FT_DIAG_STEPS"
 
@@ -72,7 +75,7 @@ def _batch_info(saved):
 def _build_trainer_class():
     import torch
     import sam3.train.trainer as repo_trainer
-    from ft_trainer import FtTrainer, unwrap_ddp_if_wrapped
+    from ft_trainer import FOCAL_FIXED, FtTrainer, unwrap_ddp_if_wrapped
 
     class DiagTrainer(FtTrainer):
         def __init__(self, **kwargs):
@@ -156,7 +159,8 @@ def _build_trainer_class():
                    "loss": float(next(iter(loss_mts.values())).val) if loss_mts else None,
                    "grad_scale": float(self.scaler.get_scale()) if self.scaler.is_enabled() else None,
                    "weights_finite": self._weights_finite(), "n_with_grad": g["n_with_grad"],
-                   "n_bad_grads": g["n_bad"], "batch": info, "step_seconds": time.time() - t0}
+                   "n_bad_grads": g["n_bad"], "batch": info, "step_seconds": time.time() - t0,
+                   "focal_elements_fixed_total": FOCAL_FIXED["elements_fixed"]}
             if g["n_bad"]:
                 rec["bad_grads"] = g["bad"]
                 rec["loss_parts"] = {k: float(m.val) for k, m in extra_loss_mts.items()}
@@ -255,6 +259,7 @@ def summarize():
             "bad_steps_list": [r["step"] for r in st if r["n_bad_grads"]][:300],
             "final_grad_scale": st[-1]["grad_scale"] if st else None,
             "weights_finite_at_end": st[-1]["weights_finite"] if st else None,
+            "focal_elements_fixed": st[-1].get("focal_elements_fixed_total") if st else None,
             "reruns": reruns}
     fc.save_json_atomic(DIAG_ROOT / "diag_nan_summary.json", out)
     return out
@@ -291,7 +296,8 @@ def main():
             fc.log(f"  {k}: {v}")
             continue
         fc.log(f"  {k}: {v['bad_steps']}/{v['steps']} steps with non-finite gradients (first {v['first_bad_step']}), "
-               f"final scale {v['final_grad_scale']}, weights finite {v['weights_finite_at_end']}")
+               f"final scale {v['final_grad_scale']}, weights finite {v['weights_finite_at_end']}, "
+               f"focal NaN entries fixed {v['focal_elements_fixed']}")
         for r in v["reruns"]:
             fc.log(f"    step {r['step']}: anomaly -> {r['anomaly_result']}: {r['anomaly_error'][:160]}")
             fc.log(f"    step {r['step']}: fp32 -> {r['fp32_result']}, bad grad tensors {r['fp32_bad_grads']}")

@@ -64,7 +64,11 @@ SEED = 0
 # (no optimizer step, the repo GradScaler skips it) instead of killing the job; every skip is written to
 # <ds>_<cfg>_skipped_steps.json. A run with no bad batch is identical with or without the guard, so the guard is
 # NOT part of the training fingerprint (City A2, trained before it, stays valid).
-TRAIN_GUARD = "skip-nonfinite-1"
+TRAIN_GUARD = "skip-nonfinite-2"       # 2 (28/11): also counts steps with non-finite gradients
+# Fix of the repo Triton focal-loss backward (28/11, ft_trainer.py): NaN entries (0 * inf when the sigmoid
+# saturates and gamma < 1, i.e. the presence loss) are replaced by the analytic gradient; finite entries are
+# bit-identical. Runs that never hit the bug (City A2) are unchanged, so it is not in the fingerprint.
+FOCAL_BWD_FIX = "focal-bwd-nan-fix-1"
 SKIP_MAX_CONSECUTIVE = 5                # this many bad batches in a row -> stop (the model itself is broken)
 SKIP_MAX_TOTAL = 50                     # more than this many skipped batches in one model -> stop
 
