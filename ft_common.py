@@ -59,6 +59,15 @@ PATIENCE = 2                            # stop after 2 epochs without a signific
 MIN_GAIN = 0.001                        # significant gain = +0.1 mIoU point on holdout
 SEED = 0
 
+# Non-finite guard of FtTrainer (added 28/11 after VOC A2 crashed at step ~240 of epoch 0 with a NaN matching
+# cost in the repo matcher). A training batch whose forward gives a non-finite matching cost or loss is SKIPPED
+# (no optimizer step, the repo GradScaler skips it) instead of killing the job; every skip is written to
+# <ds>_<cfg>_skipped_steps.json. A run with no bad batch is identical with or without the guard, so the guard is
+# NOT part of the training fingerprint (City A2, trained before it, stays valid).
+TRAIN_GUARD = "skip-nonfinite-1"
+SKIP_MAX_CONSECUTIVE = 5                # this many bad batches in a row -> stop (the model itself is broken)
+SKIP_MAX_TOTAL = 50                     # more than this many skipped batches in one model -> stop
+
 # Label conversion for training (decided 17/11)
 VOID_FILL_PX = 3                        # VOC void <= 3 px from a labelled pixel takes its label
 CITY_MIN_PIECE = 64                     # City pole/light/sign pieces < 64 px join the nearest piece

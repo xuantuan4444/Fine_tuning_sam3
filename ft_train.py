@@ -9,7 +9,8 @@ trainer.run(). Killed? Run the same command again: the Trainer resumes from <ds>
 and FtTrainer skips the epochs already in the holdout history.
 
 Output (outputs/<ds>_<cfg>/): <ds>_<cfg>_best.pt / _best.json / _holdout_history.json / _holdout_conf_tau.npz /
-_params.json / _train_log/ / _train_config.yaml / _train_done.json. The resume folder is deleted at the end.
+_params.json / _train_log/ / _train_config.yaml / _train_done.json, and _skipped_steps.json only if the non-finite
+guard of ft_trainer skipped a batch. The resume folder is deleted at the end.
 """
 from __future__ import annotations
 
@@ -137,13 +138,16 @@ def main():
     if not best or not best.get("finished") or not fc.model_file(paths, ds, cfg, "best.pt").exists():
         raise fc.PipelineError(f"{ds} {cfg}: trainer returned but the run is not finished (see {run_dir})")
     hours = sum(e["train_seconds"] + e["eval_seconds"] for e in hist["epochs"].values()) / 3600
+    skipped = (fc.load_json(fc.model_file(paths, ds, cfg, "skipped_steps.json")) or {"skipped": []})["skipped"]
     shutil.rmtree(Path(c.trainer.checkpoint.save_dir), ignore_errors=True)        # temporary resume file
     fc.save_json_atomic(done_f, {"fingerprint": fp, "best": best, "hours_train_and_holdout": hours,
+                                 "train_guard": fc.TRAIN_GUARD, "skipped_steps": len(skipped),
                                  "this_session_hours": (time.time() - t0) / 3600, "finished": fc.now(),
                                  "torch": torch.__version__,
                                  "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"})
     fc.log(f"{ds} {cfg}: done. best epoch {best['epoch']} / {best['epochs_run']} run, holdout mIoU "
-           f"{best['holdout_miou']:.4f} at tau {best['tau']}; stopped_early={best['stopped_early']} hit_cap={best['hit_cap']}")
+           f"{best['holdout_miou']:.4f} at tau {best['tau']}; stopped_early={best['stopped_early']} hit_cap={best['hit_cap']}; "
+           f"skipped batches {len(skipped)}")
 
 
 if __name__ == "__main__":
