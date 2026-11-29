@@ -3,12 +3,12 @@
 #SBATCH --output=logs/sam3_pc59_%j.out
 #SBATCH --error=logs/sam3_pc59_%j.err
 #SBATCH --account=uit
-#SBATCH --partition=normal
+#SBATCH --partition=large
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=72:00:00
-#SBATCH --gres=gpu:2g.35gb:1
+#SBATCH --gres=gpu:3g.71gb:1
 
 # Job 2 of Method A (PASCAL-Context 59): A2 then A1, run_finetune_pc59.py, same paths.yaml as the main job
 # (needs pc59_root; out_root = the main job's out_root, outputs go to <out_root>/pc59/).
